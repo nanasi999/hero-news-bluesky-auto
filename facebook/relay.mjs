@@ -7,7 +7,8 @@ export const PAGE = '1366592206538225';
 const REPO = 'nanasi999/hero-news-bluesky-auto';
 const BRANCH = 'actions-state/social-posting';
 const STATE = 'facebook-state.json';
-const EXPIRES = 1795733588;
+// User's new-articles-only switch, 2026-12-04 17:19:40 JST. Never advance on redeploy.
+export const FRESH_AFTER = Date.parse('2026-12-04T08:19:40Z');
 const hash = value => createHash('sha256').update(value).digest('hex');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -25,7 +26,7 @@ export function entries(source) {
     if (!message || message.length > 5000) throw new Fault('INVALID_ARTICLE');
     return {key: entry.key, message, link};
   });
-  // Ordering from a JSON object is not a publication date. Use verified timestamps.
+  // SNS creation time is only queue ordering, never proof of article publication.
   const times = new Map();
   for (const row of Object.values(source.posts)) {
     if (row.platform !== 'bluesky' || row.stage !== 'confirmed') continue;
@@ -44,16 +45,18 @@ export function validate(state) {
   for (const [key, row] of Object.entries(state.posts)) {
     if (!/^[a-f0-9]{64}$/.test(key) || !row || !['baseline', 'pending', 'sending', 'confirmed'].includes(row.status)) throw new Fault('INVALID_STATE');
     if (row.status === 'confirmed' && !new RegExp('^' + PAGE + '_\\d+$').test(row.id || '')) throw new Fault('INVALID_STATE');
+    if (row.articleId !== undefined && (!Number.isSafeInteger(row.articleId) || row.articleId <= 0)) throw new Fault('INVALID_STATE');
   }
   if (state.incident !== null && (!state.incident || !/^[A-Z0-9_]+$/.test(state.incident.code) ||
       !Number.isFinite(state.incident.retryAt))) throw new Fault('INVALID_STATE');
 }
 
-export async function deliver({source, read, save, health, send, verify, now = () => Date.now()}) {
+export async function deliver({source, read, save, health, send, verify, publication = publicationClient(), now = () => Date.now()}) {
   let {state, sha} = await read();
-  const first = state === null;
-  if (first) state = {version: 1, page: PAGE, posts: {}, incident: null, initialized: false};
+  // This is an established relay. Missing history must never recreate a sending queue.
+  if (state === null) throw new Fault('STATE_MISSING');
   validate(state);
+  if (!state.initialized) throw new Fault('STATE_NOT_INITIALIZED');
   if (state.incident && state.incident.retryAt > now()) {
     return {status: 'paused', sent: 0, code: state.incident.code, notify: false};
   }
@@ -62,14 +65,6 @@ export async function deliver({source, read, save, health, send, verify, now = (
   try {
     await health();
     const candidates = entries(await source());
-    if (!state.initialized) {
-      if (!candidates.length || !candidates.some(e => e.time > 0)) throw new Fault('SOURCE_EMPTY');
-      for (const e of candidates) state.posts[e.key] = {status: 'baseline'};
-      const latest = candidates.at(-1);
-      state.posts[latest.key] = {status: 'pending'};
-      state.initialized = true;
-      await checkpoint();
-    }
     // A known post ID can be reconciled by reading; this never repeats a POST.
     for (const row of Object.values(state.posts)) {
       if (row.status !== 'sending' || !row.id) continue;
@@ -77,11 +72,27 @@ export async function deliver({source, read, save, health, send, verify, now = (
       row.status = 'confirmed';
       await checkpoint();
     }
-    for (const entry of candidates) {
+    for (const candidate of candidates) {
       if (sent >= 10) break;
-      const existing = state.posts[entry.key];
+      const existing = state.posts[candidate.key];
       if (existing && existing.status !== 'pending') continue;
-      state.posts[entry.key] = {status: 'sending', link: entry.link, message: entry.message};
+      const proof = await publication(candidate);
+      const published = proof?.time;
+      if (!Number.isSafeInteger(published) || published <= 0 || published > now()) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+      if (!proof || !Number.isSafeInteger(proof.id) || proof.id <= 0 || !/^https:\/\/hero-news\.com\/archives\/[A-Za-z0-9_-]+\.html$/.test(proof.link)) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+      const entry = {...candidate, key: hash(proof.link), link: proof.link};
+      // Canonical permalink and ?p=ID share a reservation, in either arrival order.
+      const canonical = state.posts[entry.key];
+      const legacyId = state.posts[hash('https://hero-news.com/?p=' + proof.id)];
+      const sameArticle = Object.values(state.posts).find(row => row.articleId === proof.id && row.status !== 'pending');
+      if ((canonical && canonical.status !== 'pending') || (legacyId && legacyId.status !== 'pending') || sameArticle) continue;
+      if (published <= FRESH_AFTER) {
+        state.posts[entry.key] = {status: 'baseline', reason: 'published_before_fresh_only',
+          link: entry.link, articleId: proof.id, publishedAt: new Date(published).toISOString()};
+        await checkpoint();
+        continue;
+      }
+      state.posts[entry.key] = {status: 'sending', link: entry.link, articleId: proof.id, message: entry.message};
       await checkpoint();
       let id;
       try { id = await send(entry); }
@@ -93,7 +104,7 @@ export async function deliver({source, read, save, health, send, verify, now = (
       state.posts[entry.key].id = id;
       await checkpoint();
       await verify(id, entry);
-      state.posts[entry.key] = {status: 'confirmed', id};
+      state.posts[entry.key] = {status: 'confirmed', id, articleId: proof.id};
       await checkpoint();
       sent++;
     }
@@ -108,6 +119,45 @@ export async function deliver({source, read, save, health, send, verify, now = (
     await checkpoint();
     return {status: 'paused', code, sent, notify};
   }
+}
+
+// Read the original WordPress publication time. Missing/ambiguous data must retry,
+// not become a permanent baseline. Neither modified time nor SNS time is a fallback.
+export function publicationClient(fetcher = fetch, sleep = pause) {
+  return async entry => {
+    let url, match, postId;
+    try {
+      url = new URL(entry.link);
+      if (url.origin !== 'https://hero-news.com' || url.username || url.password || url.hash) throw Error();
+      match = /^\/archives\/([A-Za-z0-9_-]+)\.html$/.exec(url.pathname);
+      if (match && !url.search) { /* canonical permalink */ }
+      else if (url.pathname === '/' && /^\?p=[1-9]\d*$/.test(url.search)) postId = Number(url.searchParams.get('p'));
+      else throw Error();
+      if (postId !== undefined && !Number.isSafeInteger(postId)) throw Error();
+    } catch { throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED'); }
+    const endpoint = 'https://hero-news.com/wp-json/wp/v2/posts' +
+      (postId ? '/' + postId + '?' : '?slug=' + encodeURIComponent(match[1]) + '&per_page=2&') +
+      '_fields=id,link,status,date_gmt';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetcher(endpoint, {method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15000), headers: {Accept: 'application/json'}});
+        if (!res.ok) throw Error();
+        const body = await res.json();
+        const row = postId ? body : Array.isArray(body) && body.length === 1 ? body[0] : null;
+        if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || row.status !== 'publish') throw Error();
+        const canonical = new URL(row.link);
+        if (!/^https:\/\/hero-news\.com\/archives\/[A-Za-z0-9_-]+\.html$/.test(canonical.href) || canonical.username || canonical.password) throw Error();
+        if (postId ? row.id !== postId : canonical.href !== url.href) throw Error();
+        if (typeof row.date_gmt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(row.date_gmt)) throw Error();
+        const published = Date.parse(row.date_gmt + 'Z');
+        if (!Number.isSafeInteger(published) || new Date(published).toISOString() !== row.date_gmt + '.000Z') throw Error();
+        return {time: published, link: canonical.href, id: row.id};
+      } catch {
+        if (attempt === 2) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+        await sleep(1000 * 2 ** attempt);
+      }
+    }
+  };
 }
 
 export function graphClient(token, fetcher = fetch, sleep = pause) {
@@ -222,6 +272,11 @@ export function githubStore(token, fetcher = fetch, sleep = pause) {
   };
 }
 
+export function deliverySummary(result) {
+  const summary = `Facebook: ${result.status}; confirmed this run: ${result.sent}; ${result.code || 'no incident'}.`;
+  return {summary, markdown: `## Facebook delivery\n${summary}\n\n${result.status === 'paused' ? 'Publication is paused or requires reconciliation. This is NOT a successful delivery. Repeated incident emails are suppressed.\n' : ''}Only articles published after 2026-12-04 17:19:40 JST are eligible. Unverified publication dates pause delivery for retry.\nCurrent token expiry is not verified; a successful identity check does not establish its expiry.\n`};
+}
+
 async function main() {
   if (process.env.GITHUB_ACTIONS !== 'true' || process.env.GITHUB_REPOSITORY !== REPO || process.env.GITHUB_REF !== 'refs/heads/main') throw new Fault('UNAUTHORIZED_RUNNER');
   const store = githubStore(process.env.GH_STATE_TOKEN);
@@ -231,13 +286,12 @@ async function main() {
     health: async () => { api = graphClient(process.env.FACEBOOK_PAGE_ACCESS_TOKEN); await api.health(); },
     send: entry => api.send(entry), verify: (id, entry) => api.verify(id, entry)
   });
-  const days = Math.floor((EXPIRES * 1000 - Date.now()) / 86400000);
-  const summary = `Facebook: ${result.status}; confirmed this run: ${result.sent}; ${result.code || 'no incident'}.`;
+  const {summary, markdown} = deliverySummary(result);
   console.log(summary);
-  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY,
-    `## Facebook delivery\n${summary}\n\n${result.status === 'paused' ? 'Publication is paused or requires reconciliation. This is NOT a successful delivery. Repeated incident emails are suppressed.\n' : ''}Token expiry recorded at setup: 2026-11-27. ${days <= 14 ? '**Renew the Page token now.**' : ''}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, markdown);
   if (result.notify) { console.error('::error::Facebook delivery paused: ' + result.code); process.exitCode = 1; }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(e => { console.error('Facebook stopped safely: ' + faultCode(e)); process.exitCode = 1; });
 }
+

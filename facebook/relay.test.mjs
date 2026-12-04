@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {PAGE, Fault, entries, validate, deliver, graphClient, githubStore} from './relay.mjs';
+import {PAGE, Fault, entries, validate, deliver, graphClient, githubStore, publicationClient, deliverySummary} from './relay.mjs';
 
 globalThis.fetch = () => { throw Error('Network forbidden in tests'); };
+test('summary never reports an obsolete token expiry as the current credential', () => {
+  const healthy = deliverySummary({status: 'healthy', sent: 0});
+  assert.match(healthy.markdown, /Current token expiry is not verified/);
+  assert.doesNotMatch(healthy.markdown, /2026-11-27|Renew the Page token now/);
+  assert.match(healthy.summary, /confirmed this run: 0/);
+  assert.match(deliverySummary({status: 'paused', sent: 0, code: 'ARTICLE_PUBLICATION_UNVERIFIED'}).markdown, /NOT a successful delivery/);
+});
 const copy = value => structuredClone(value);
 const item = (n, title = '\u4eee\u9762\u30e9\u30a4\u30c0\u30fc test') => ({
   platform: 'bluesky', stage: 'confirmed', identifiers: [`https://hero-news.com/archives/${n}.html`],
@@ -11,19 +18,22 @@ const item = (n, title = '\u4eee\u9762\u30e9\u30a4\u30c0\u30fc test') => ({
 });
 const ledger = (...rows) => ({posts: Object.fromEntries(rows.map((r, i) => [String(i), r]))});
 const blank = () => ({version: 1, page: PAGE, initialized: true, posts: {}, incident: null});
-function harness(source = ledger(item(1)), initial = null) {
+const proof = (entry, iso = '2026-12-04T08:19:41Z') => ({time: Date.parse(iso), link: entry.link, id: 100 + Number(/\/(\d+)\.html$/.exec(entry.link)?.[1])});
+function harness(source = ledger(item(1)), initial = blank()) {
   let state = copy(initial), sha = initial ? 1 : null, time = 1800000000000;
   const sent = [], verified = [];
   const deps = {
     source: async () => copy(source), read: async () => ({state: copy(state), sha}),
     save: async (old, body) => { assert.equal(old, sha); state = copy(body); sha = (sha || 0) + 1; return sha; },
+    publication: async e => proof(e),
     health: async () => {}, send: async e => { sent.push(copy(e)); return PAGE + '_' + sent.length; },
     verify: async (id, entry) => { verified.push({id, entry: copy(entry)}); }, now: () => time
   };
   return {deps, sent, verified, state: () => copy(state), advance: () => { time += 7 * 3600000; }, source: s => { source = s; }};
 }
-test('baseline publishes latest timestamp only, not object order or history', async () => {
+test('publication dates are proven before excluding newly observed history', async () => {
   const h = harness(ledger(item(9), item(1), item(5)));
+  h.deps.publication = async e => proof(e, e.link.endsWith('/9.html') ? '2026-12-04T08:19:41Z' : '2026-12-04T08:19:39Z');
   const result = await deliver(h.deps);
   assert.equal(result.sent, 1); assert.ok(h.sent[0].link.endsWith('/9.html'));
   assert.equal(Object.values(h.state().posts).filter(x => x.status === 'baseline').length, 2);
@@ -56,11 +66,11 @@ test('new article after initialization publishes once', async () => {
   const h = harness(); await deliver(h.deps); h.source(ledger(item(1), item(2)));
   assert.equal((await deliver(h.deps)).sent, 1); await deliver(h.deps); assert.equal(h.sent.length, 2);
 });
-test('empty or undated initial source cannot baseline away articles', async () => {
+test('empty source is idle; missing SNS timestamp never excludes a verified new article', async () => {
   const h = harness(ledger()); const r = await deliver(h.deps);
-  assert.equal(r.code, 'SOURCE_EMPTY'); assert.equal(r.notify, true); assert.equal(h.state().initialized, false);
+  assert.equal(r.status, 'healthy'); assert.equal(r.sent, 0); assert.equal(h.state().initialized, true);
   h.advance(); const a = item(1); delete a.payload.createdAt; h.source(ledger(a));
-  await deliver(h.deps); assert.equal(h.sent.length, 0);
+  await deliver(h.deps); assert.equal(h.sent.length, 1);
 });
 test('lost publication response is never automatically resent', async () => {
   const h = harness(); h.deps.send = async e => { h.sent.push(e); throw new Fault('FACEBOOK_RESPONSE_UNCERTAIN'); };
@@ -114,6 +124,45 @@ for (const state of [{...blank(), page: 'other'}, {...blank(), initialized: unde
   test('invalid state fails closed: ' + JSON.stringify(state), () => assert.throws(() => validate(state)));
 }
 const response = (body, status = 200) => ({ok: status < 300, status, json: async () => body});
+
+test('late-arriving old article is excluded by article publication, not SNS creation time', async () => {
+  const old = item(1); old.payload.createdAt = '2026-12-05T00:00:00Z';
+  const h = harness(ledger(old), blank());
+  h.deps.publication = async e => proof(e, '2026-12-04T08:19:39Z');
+  const result = await deliver(h.deps);
+  assert.equal(result.sent, 0); assert.equal(h.sent.length, 0);
+  const row = Object.values(h.state().posts)[0];
+  assert.equal(row.status, 'baseline'); assert.equal(row.reason, 'published_before_fresh_only');
+  assert.equal(row.publishedAt, '2026-12-04T08:19:39.000Z');
+});
+
+test('cutoff second is excluded and next second posts exactly once', async () => {
+  const h = harness(ledger(item(1), item(2)), blank());
+  h.deps.publication = async e => proof(e, e.link.endsWith('/1.html') ? '2026-12-04T08:19:40Z' : '2026-12-04T08:19:41Z');
+  assert.equal((await deliver(h.deps)).sent, 1);
+  assert.ok(h.sent[0].link.endsWith('/2.html'));
+  assert.equal((await deliver(h.deps)).sent, 0);
+});
+
+for (const value of [null, undefined, NaN, 0, Infinity, '2026-12-04T08:19:41Z', 1900000000000]) {
+  test('unverified or future publication holds without permanent exclusion: ' + value, async () => {
+    const h = harness(ledger(item(1)), blank()); h.deps.publication = async e => ({...proof(e), time: value});
+    const result = await deliver(h.deps);
+    assert.equal(result.status, 'paused'); assert.equal(result.code, 'ARTICLE_PUBLICATION_UNVERIFIED');
+    assert.equal(h.sent.length, 0); assert.equal(Object.keys(h.state().posts).length, 0);
+    h.advance(); h.deps.publication = async e => proof(e);
+    assert.equal((await deliver(h.deps)).sent, 1);
+  });
+}
+
+test('publication lookup failure retries later and preserves prior confirmed/baseline records', async () => {
+  const h = harness(ledger(item(1), item(2)), blank()); await deliver(h.deps);
+  const before = h.state().posts; h.source(ledger(item(1), item(2), item(3)));
+  h.deps.publication = async () => { throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED'); };
+  assert.equal((await deliver(h.deps)).status, 'paused'); assert.deepEqual(h.state().posts, before);
+  h.advance(); h.deps.publication = async e => proof(e);
+  assert.equal((await deliver(h.deps)).sent, 1);
+});
 test('Graph adapter exact request contract, fixed destination, no token URL', async () => {
   const calls = [], token = 'FAKE_TEST_TOKEN';
   const api = graphClient(token, async (url, options) => {
@@ -228,3 +277,100 @@ test('state writes are restricted to Facebook file, not shared ledger or Telegra
   await store.save(null, blank());
   assert.deepEqual(urls, [{url: 'https://api.github.com/repos/nanasi999/hero-news-bluesky-auto/contents/facebook-state.json', method: 'PUT'}]);
 });
+
+const wpRow = {id: 131904, link: 'https://hero-news.com/archives/1796358994.html', status: 'publish', date_gmt: '2026-12-04T06:00:46'};
+test('publication reader binds exact canonical URL and uses GMT original date, not modified date', async () => {
+  const calls = [];
+  const read = publicationClient(async (url, options) => {
+    calls.push({url, options}); return response([{...wpRow, modified_gmt: '2026-12-06T00:00:00'}]);
+  });
+  assert.deepEqual(await read({link: wpRow.link}), {time: Date.parse('2026-12-04T06:00:46Z'), id: wpRow.id, link: wpRow.link});
+  assert.equal(calls[0].url, 'https://hero-news.com/wp-json/wp/v2/posts?slug=1796358994&per_page=2&_fields=id,link,status,date_gmt');
+  assert.equal(calls[0].options.method, 'GET'); assert.equal(calls[0].options.redirect, 'error');
+  assert.deepEqual(calls[0].options.headers, {Accept: 'application/json'});
+});
+test('numeric article ID lookup binds returned ID', async () => {
+  const read = publicationClient(async url => {
+    assert.equal(url, 'https://hero-news.com/wp-json/wp/v2/posts/131904?_fields=id,link,status,date_gmt');
+    return response(wpRow);
+  });
+  assert.deepEqual(await read({link: 'https://hero-news.com/?p=131904'}), {time: Date.parse('2026-12-04T06:00:46Z'), id: wpRow.id, link: wpRow.link});
+  await assert.rejects(() => publicationClient(async () => response({...wpRow, id: 2}), async () => {})({link: 'https://hero-news.com/?p=131904'}), /ARTICLE_PUBLICATION_UNVERIFIED/);
+});
+for (const body of [[], [wpRow, wpRow], {...wpRow}, [{...wpRow, status: 'draft'}], [{...wpRow, id: 0}], [{...wpRow, link: 'https://evil.test/'}], [{...wpRow, link: 'https://hero-news.com/archives/other.html'}], [{...wpRow, date_gmt: null}], [{...wpRow, date_gmt: '2026-12-04T06:00:46+09:00'}], [{...wpRow, date_gmt: '2026-02-30T06:00:46'}]]) {
+  test('ambiguous/mismatched/invalid publication is held: ' + JSON.stringify(body), async () => {
+    let count = 0;
+    const read = publicationClient(async () => { count++; return response(body); }, async () => {});
+    await assert.rejects(() => read({link: wpRow.link}), /ARTICLE_PUBLICATION_UNVERIFIED/); assert.equal(count, 3);
+  });
+}
+for (const link of ['https://evil.test/archives/1.html', 'https://hero-news.com@evil.test/archives/1.html', 'https://user@hero-news.com/archives/1.html', 'http://hero-news.com/archives/1.html', 'https://hero-news.com/archives/1.html?x=1', 'https://hero-news.com/archives/1.html#x', 'https://hero-news.com/?p=9007199254740992']) {
+  test('invalid article lookup destination rejected before network: ' + link, async () => {
+    let count = 0; const read = publicationClient(async () => { count++; throw Error(); });
+    await assert.rejects(() => read({link}), /ARTICLE_PUBLICATION_UNVERIFIED/); assert.equal(count, 0);
+  });
+}
+test('HTTP errors and invalid JSON hold after bounded GET retries', async () => {
+  for (const fetcher of [async () => response([], 503), async () => ({ok: true, json: async () => { throw Error('private response'); }}), async () => { throw Error('private response'); }]) {
+    await assert.rejects(() => publicationClient(fetcher, async () => {})({link: wpRow.link}), e => e.message === 'ARTICLE_PUBLICATION_UNVERIFIED');
+  }
+});
+test('unknown publication is not permanently baselined', async () => {
+  const h = harness(); h.deps.publication = async () => null;
+  assert.equal((await deliver(h.deps)).status, 'paused'); assert.deepEqual(h.state().posts, {});
+  h.advance(); h.deps.publication = async e => proof(e);
+  assert.equal((await deliver(h.deps)).sent, 1);
+});
+test('known baseline and confirmed entries never fetch publication or change', async () => {
+  const h = harness(ledger(item(1), item(2)), blank());
+  h.deps.publication = async e => proof(e, e.link.endsWith('/1.html') ? '2026-12-04T08:19:39Z' : '2026-12-04T08:19:41Z');
+  await deliver(h.deps); const before = h.state();
+  h.deps.publication = async () => { throw Error('must not fetch'); };
+  assert.equal((await deliver(h.deps)).status, 'healthy'); assert.deepEqual(h.state(), before);
+});
+
+for (const initial of [null, {...blank(), initialized: false}]) {
+  test('missing or uninitialized operational history stops before any side effect: ' + JSON.stringify(initial), async () => {
+    const h = harness(ledger(item(1)), initial); let saves = 0, reads = 0;
+    h.deps.save = async () => { saves++; }; h.deps.health = async () => { reads++; };
+    await assert.rejects(() => deliver(h.deps), /STATE_MISSING|STATE_NOT_INITIALIZED/);
+    assert.equal(saves, 0); assert.equal(reads, 0); assert.equal(h.sent.length, 0);
+  });
+}
+const aliasItem = () => { const a = item(2); a.identifiers = ['https://hero-news.com/?p=101']; return a; };
+const aliasProof = async () => ({time: Date.parse('2026-12-04T08:19:41Z'), link: 'https://hero-news.com/archives/1.html', id: 101});
+for (const reverse of [false, true]) {
+  test('canonical and ID aliases arriving together or sequentially send once, reverse=' + reverse, async () => {
+    const pair = reverse ? [aliasItem(), item(1)] : [item(1), aliasItem()];
+    for (const together of [false, true]) {
+      const h = harness(ledger(...(together ? pair : [pair[0]]))); h.deps.publication = aliasProof;
+      await deliver(h.deps); h.source(ledger(...pair)); await deliver(h.deps);
+      assert.equal(h.sent.length, 1); assert.equal(h.sent[0].link, 'https://hero-news.com/archives/1.html');
+      assert.equal(Object.values(h.state().posts).filter(x => x.status === 'confirmed').length, 1);
+    }
+  });
+}
+for (const known of [item(1), aliasItem()]) {
+  for (const status of ['confirmed', 'baseline', 'sending']) {
+    test('pre-policy canonical or ID reservation is retained: ' + known.identifiers[0] + ' ' + status, async () => {
+      const key = entries(ledger(known))[0].key;
+      const state = blank(); state.posts[key] = status === 'confirmed' ? {status, id: PAGE + '_88'} : {status};
+      const h = harness(ledger(item(1), aliasItem()), state); h.deps.publication = aliasProof;
+      await deliver(h.deps); assert.equal(h.sent.length, 0); assert.deepEqual(h.state().posts, state.posts);
+    });
+  }
+}
+test('alias response uncertainty and rejection retain canonical single-POST reservation semantics', async () => {
+  for (const rejected of [false, true]) {
+    const h = harness(ledger(aliasItem())); h.deps.publication = aliasProof;
+    let calls = 0; h.deps.send = async () => { calls++; if (calls === 1) throw new Fault('FACEBOOK_API_REJECTED', {rejected}); return PAGE + '_2'; };
+    await deliver(h.deps); h.advance(); h.source(ledger(item(1), aliasItem())); await deliver(h.deps);
+    assert.equal(calls, rejected ? 2 : 1);
+  }
+});
+test('WordPress article ID also protects changed canonical paths', async () => {
+  const h = harness(ledger(item(1))); h.deps.publication = aliasProof; await deliver(h.deps);
+  h.source(ledger(item(3))); h.deps.publication = async () => ({...await aliasProof(), link:'https://hero-news.com/archives/3.html'});
+  await deliver(h.deps); assert.equal(h.sent.length, 1);
+});
+
