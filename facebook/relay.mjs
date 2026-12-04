@@ -123,7 +123,7 @@ export async function deliver({source, read, save, health, send, verify, publica
 
 // Read the original WordPress publication time. Missing/ambiguous data must retry,
 // not become a permanent baseline. Neither modified time nor SNS time is a fallback.
-export function publicationClient(fetcher = fetch, sleep = pause) {
+export function publicationClient(fetcher = fetch, sleep = pause, diagnostic = row => console.error('Facebook publication lookup: ' + JSON.stringify(row))) {
   return async entry => {
     let url, match, postId;
     try {
@@ -139,21 +139,29 @@ export function publicationClient(fetcher = fetch, sleep = pause) {
       (postId ? '/' + postId + '?' : '?slug=' + encodeURIComponent(match[1]) + '&per_page=2&') +
       '_fields=id,link,status,date_gmt';
     for (let attempt = 0; attempt < 3; attempt++) {
+      let reason = 'transport', status = null;
       try {
         const res = await fetcher(endpoint, {method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15000), headers: {Accept: 'application/json'}});
+        status = res.status; reason = 'http';
         if (!res.ok) throw Error();
+        reason = 'json';
         const body = await res.json();
+        reason = 'identity';
         const row = postId ? body : Array.isArray(body) && body.length === 1 ? body[0] : null;
         if (!row || !Number.isSafeInteger(row.id) || row.id <= 0 || row.status !== 'publish') throw Error();
         const canonical = new URL(row.link);
         if (!/^https:\/\/hero-news\.com\/archives\/[A-Za-z0-9_-]+\.html$/.test(canonical.href) || canonical.username || canonical.password) throw Error();
         if (postId ? row.id !== postId : canonical.href !== url.href) throw Error();
+        reason = 'date';
         if (typeof row.date_gmt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(row.date_gmt)) throw Error();
         const published = Date.parse(row.date_gmt + 'Z');
         if (!Number.isSafeInteger(published) || new Date(published).toISOString() !== row.date_gmt + '.000Z') throw Error();
         return {time: published, link: canonical.href, id: row.id};
       } catch {
-        if (attempt === 2) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+        if (attempt === 2) {
+          diagnostic({endpoint, status, reason});
+          throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+        }
         await sleep(1000 * 2 ** attempt);
       }
     }

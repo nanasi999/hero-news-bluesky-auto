@@ -315,6 +315,13 @@ test('HTTP errors and invalid JSON hold after bounded GET retries', async () => 
     await assert.rejects(() => publicationClient(fetcher, async () => {})({link: wpRow.link}), e => e.message === 'ARTICLE_PUBLICATION_UNVERIFIED');
   }
 });
+
+test('publication diagnostics expose only the public endpoint, HTTP status and failure stage', async () => {
+  const diagnostics = [];
+  const read = publicationClient(async () => response({private: 'must not log'}, 403), async () => {}, row => diagnostics.push(row));
+  await assert.rejects(() => read({link: wpRow.link}), /ARTICLE_PUBLICATION_UNVERIFIED/);
+  assert.deepEqual(diagnostics, [{endpoint: 'https://hero-news.com/wp-json/wp/v2/posts?slug=1796358994&per_page=2&_fields=id,link,status,date_gmt', status: 403, reason: 'http'}]);
+});
 test('unknown publication is not permanently baselined', async () => {
   const h = harness(); h.deps.publication = async () => null;
   assert.equal((await deliver(h.deps)).status, 'paused'); assert.deepEqual(h.state().posts, {});
