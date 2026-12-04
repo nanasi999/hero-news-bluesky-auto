@@ -1,9 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {PAGE, Fault, entries, validate, deliver, graphClient, githubStore, publicationClient, deliverySummary} from './relay.mjs';
+import {PAGE, Fault, entries, validate, deliver, graphClient, githubStore, publicationClient, rssPublicationClient, parsePublicationFeed, deliverySummary} from './relay.mjs';
 
 globalThis.fetch = () => { throw Error('Network forbidden in tests'); };
+const rssItem = '<item><link>https://hero-news.com/archives/1796322886.html</link><guid isPermaLink="false">https://hero-news.com/?p=131833</guid><pubDate>Fri, 04 Dec 2026 09:00:44 +0000</pubDate><description><![CDATA[<item><pubDate>fake</pubDate></item>]]></description></item>';
+const rss = content => '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><link>https://hero-news.com</link>' + content + '</channel></rss>';
+test('RSS original date binds exact canonical URL and GUID and ignores description markup', async () => {
+  const calls = [];
+  const read = rssPublicationClient(async (url, options) => {calls.push({url, options});return new Response(rss(rssItem));});
+  const entry = {link:'https://hero-news.com/archives/1796322886.html',sourceArticleId:131833};
+  assert.deepEqual(await read(entry), {id:131833,link:entry.link,time:Date.parse('2026-12-04T09:00:44Z')});
+  await read(entry); assert.equal(calls.length,1);
+  assert.equal(calls[0].url,'https://hero-news.com/feed');assert.equal(calls[0].options.redirect,'error');
+  await assert.rejects(()=>read({...entry,sourceArticleId:2}),/ARTICLE_PUBLICATION_UNVERIFIED/);
+});
+for (const bad of [rss(rssItem+rssItem), rss(rssItem.replace('</description></item>','</description><pubDate>Fri, 04 Dec 2026 09:00:44 +0000</pubDate></item>')), rss(rssItem.replace('Fri, 04 Dec','Thu, 04 Dec')), rss(rssItem.replace('04 Dec','30 Feb')), rss(rssItem.replace(' +0000','')), rss(rssItem.replace('https://hero-news.com/?p=131833','https://evil.test/?p=131833')), rss(rssItem).replace('<rss','<!DOCTYPE rss [<!ENTITY x "bad">]><rss'), rss(rssItem).slice(0,-10), Buffer.from(rss(rssItem),'utf16le')]) {
+  test('unsafe or ambiguous RSS is rejected ' + String(bad).slice(-55),()=>assert.throws(()=>parsePublicationFeed(bad),/ARTICLE_PUBLICATION_UNVERIFIED/));
+}
+test('RSS HTTP failure and size overflow stop without sending or ignoring publication', async () => {
+  for (const make of [()=>new Response('denied',{status:403}),()=>new Response('x'.repeat(4*1024*1024+1))]) {
+    const read=rssPublicationClient(async()=>make(),async()=>{});
+    await assert.rejects(()=>read({link:'https://hero-news.com/archives/1796322886.html'}),/ARTICLE_PUBLICATION_UNVERIFIED/);
+  }
+});
+test('RSS absence uses strict public API and never invents a date or old baseline',async()=>{
+  const calls=[];const read=rssPublicationClient(async url=>{calls.push(url);return url.endsWith('/feed')?new Response(rss('')):new Response('denied',{status:403});},async()=>{});
+  await assert.rejects(()=>read({link:'https://hero-news.com/archives/1796322886.html'}),/ARTICLE_PUBLICATION_UNVERIFIED/);
+  assert.equal(calls.length,4);
+});
 test('summary never reports an obsolete token expiry as the current credential', () => {
   const healthy = deliverySummary({status: 'healthy', sent: 0});
   assert.match(healthy.markdown, /Current token expiry is not verified/);
@@ -44,6 +69,15 @@ test('source remains immutable and SNS duplicates merge', () => {
   const source = ledger(blue, threads), before = copy(source);
   const result = entries(source);
   assert.equal(result.length, 1); assert.equal(result[0].message, '\u4eee\u9762\u30e9\u30a4\u30c0\u30fc title'); assert.deepEqual(source, before);
+});
+
+test('source article ID is retained and a conflicting publication ID cannot send', async () => {
+  const one=item(1);one.identifiers.push('https://hero-news.com/?p=131833');
+  assert.equal(entries(ledger(one))[0].sourceArticleId,131833);
+  const h=harness(ledger(one));
+  assert.equal((await deliver(h.deps)).code,'ARTICLE_PUBLICATION_UNVERIFIED');assert.equal(h.sent.length,0);
+  const two=copy(one);two.identifiers[1]='https://hero-news.com/?p=131834';
+  assert.throws(()=>entries(ledger(one,two)),/SOURCE_ID_CONFLICT/);
 });
 test('canonical http and fragment duplicates are collapsed', () => {
   const one = item(1), two = copy(one); two.identifiers = ['http://hero-news.com/archives/1.html#top'];

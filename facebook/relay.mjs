@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {appendFile} from 'node:fs/promises';
-import {pathToFileURL} from 'node:url';
+import {pathToFileURL, fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
 import {articles} from '../telegram/relay.mjs';
 
 export const PAGE = '1366592206538225';
@@ -28,7 +29,18 @@ export function entries(source) {
   });
   // SNS creation time is only queue ordering, never proof of article publication.
   const times = new Map();
+  const articleIds = new Map();
   for (const row of Object.values(source.posts)) {
+    if (row.stage === 'confirmed' && ['bluesky', 'threads'].includes(row.platform)) {
+      const ids = (row.identifiers || []).map(x => /^https?:\/\/hero-news\.com\/\?p=([1-9]\d*)$/.exec(x)?.[1]).filter(Boolean).map(Number);
+      if (ids.some(x => !Number.isSafeInteger(x)) || new Set(ids).size > 1) throw new Fault('SOURCE_ID_CONFLICT');
+      if (ids.length) for (const link of row.identifiers || []) {
+        if (!/^https?:\/\/hero-news\.com\/archives\/[A-Za-z0-9_-]+\.html(?:#.*)?$/.test(link)) continue;
+        const canonical = new URL(link); canonical.protocol = 'https:'; canonical.hash = '';
+        if (articleIds.has(canonical.href) && articleIds.get(canonical.href) !== ids[0]) throw new Fault('SOURCE_ID_CONFLICT');
+        articleIds.set(canonical.href, ids[0]);
+      }
+    }
     if (row.platform !== 'bluesky' || row.stage !== 'confirmed') continue;
     const time = Date.parse(row.payload?.createdAt);
     if (!Number.isFinite(time)) continue;
@@ -36,7 +48,7 @@ export function entries(source) {
       try { const url = new URL(id); url.protocol = 'https:'; url.hash = ''; times.set(hash(url.href), time); } catch {}
     }
   }
-  return result.map(e => ({...e, time: times.get(e.key) || 0})).sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
+  return result.map(e => ({...e, ...(articleIds.has(e.link) ? {sourceArticleId: articleIds.get(e.link)} : {}), time: times.get(e.key) || 0})).sort((a, b) => a.time - b.time || a.key.localeCompare(b.key));
 }
 
 export function validate(state) {
@@ -51,7 +63,7 @@ export function validate(state) {
       !Number.isFinite(state.incident.retryAt))) throw new Fault('INVALID_STATE');
 }
 
-export async function deliver({source, read, save, health, send, verify, publication = publicationClient(), now = () => Date.now()}) {
+export async function deliver({source, read, save, health, send, verify, publication = rssPublicationClient(), now = () => Date.now()}) {
   let {state, sha} = await read();
   // This is an established relay. Missing history must never recreate a sending queue.
   if (state === null) throw new Fault('STATE_MISSING');
@@ -80,6 +92,7 @@ export async function deliver({source, read, save, health, send, verify, publica
       const published = proof?.time;
       if (!Number.isSafeInteger(published) || published <= 0 || published > now()) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
       if (!proof || !Number.isSafeInteger(proof.id) || proof.id <= 0 || !/^https:\/\/hero-news\.com\/archives\/[A-Za-z0-9_-]+\.html$/.test(proof.link)) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+      if (candidate.sourceArticleId !== undefined && candidate.sourceArticleId !== proof.id) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
       const entry = {...candidate, key: hash(proof.link), link: proof.link};
       // Canonical permalink and ?p=ID share a reservation, in either arrival order.
       const canonical = state.posts[entry.key];
@@ -119,6 +132,42 @@ export async function deliver({source, read, save, health, send, verify, publica
     await checkpoint();
     return {status: 'paused', code, sent, notify};
   }
+}
+
+export function parsePublicationFeed(xml) {
+  try {
+    const output = execFileSync(process.platform === 'win32' ? 'python' : 'python3',
+      [fileURLToPath(new URL('./rss-publication.py', import.meta.url))],
+      {input: xml, encoding: 'utf8', timeout: 10000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']});
+    return JSON.parse(output);
+  } catch { throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED'); }
+}
+
+export function rssPublicationClient(fetcher = fetch, sleep = pause) {
+  let feed;
+  const fallback = publicationClient(fetcher, sleep);
+  const load = async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetcher('https://hero-news.com/feed', {method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15000), headers: {Accept: 'application/rss+xml'}});
+        if (!res.ok || !res.body) throw Error();
+        const chunks = []; let bytes = 0;
+        for await (const chunk of res.body) {
+          bytes += chunk.length; if (bytes > 4 * 1024 * 1024) throw Error(); chunks.push(chunk);
+        }
+        return parsePublicationFeed(Buffer.concat(chunks));
+      } catch { if (attempt === 2) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED'); await sleep(1000 * 2 ** attempt); }
+    }
+  };
+  return async entry => {
+    feed ||= load();
+    const rows = await feed;
+    const id = /^https:\/\/hero-news\.com\/\?p=([1-9]\d*)$/.exec(entry.link)?.[1];
+    const matches = rows.filter(row => id ? row.id === Number(id) : row.link === entry.link);
+    if (!matches.length) return fallback(entry);
+    if (matches.length !== 1 || (entry.sourceArticleId !== undefined && matches[0].id !== entry.sourceArticleId)) throw new Fault('ARTICLE_PUBLICATION_UNVERIFIED');
+    return matches[0];
+  };
 }
 
 // Read the original WordPress publication time. Missing/ambiguous data must retry,
